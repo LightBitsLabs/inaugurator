@@ -1,7 +1,17 @@
 from inaugurator import sh
 from inaugurator.sed import Sed
+import ctypes
 import json
+import os
+import threading
+import time
 from subprocess import CalledProcessError
+
+FDATASYNC_TEST_PATH = '/destRoot/fdatasync_test'
+FDATASYNC_BLOCK_SIZE = 2300
+FDATASYNC_MAX_WRITES = 10000
+FDATASYNC_MAX_SECONDS = 10.0
+FDATASYNC_TIMEOUT_SECONDS = 30
 
 
 def get_cpus():
@@ -29,6 +39,70 @@ def get_fio():
         return json.loads(r)
     except Exception as e:
         {'error': e.message, 'command': sh.run('fio --name=randwrite --ioengine=libaio --iodepth=1 --rw=randwrite --bs=4k --direct=1 --numjobs=1 --size=10m --time_base=1 --runtime=10 --group_reporting --filename=/destRoot/fio_test --output-format=json')}
+
+
+def _preallocate(fd, length):
+    err = ctypes.CDLL('libc.so.6').posix_fallocate(fd, ctypes.c_long(0), ctypes.c_long(length))
+    if err:
+        raise OSError(err, os.strerror(err))
+
+
+def _fdatasync_latencies(path):
+    block = b'\0' * FDATASYNC_BLOCK_SIZE
+    deadline = time.time() + FDATASYNC_MAX_SECONDS
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        # etcd preallocates its WAL files the same way: each overwrite then also
+        # converts an unwritten extent, which fdatasync must commit.
+        _preallocate(fd, FDATASYNC_BLOCK_SIZE * FDATASYNC_MAX_WRITES)
+        os.fsync(fd)
+        latencies = []
+        while len(latencies) < FDATASYNC_MAX_WRITES and time.time() < deadline:
+            start = time.time()
+            os.write(fd, block)
+            os.fdatasync(fd)
+            latencies.append(time.time() - start)
+        if not latencies:
+            raise RuntimeError('preallocation used the whole %s seconds' % FDATASYNC_MAX_SECONDS)
+        return latencies
+    finally:
+        os.close(fd)
+        os.unlink(path)
+
+
+def summarize_latencies(latencies):
+    ordered = sorted(latencies)
+    count = len(ordered)
+    return {
+        'block_size': FDATASYNC_BLOCK_SIZE,
+        'count': count,
+        'iops': round(count / sum(ordered), 1),
+        'p50_ms': round(ordered[count // 2] * 1000, 3),
+        'p99_ms': round(ordered[min(count - 1, int(count * 0.99))] * 1000, 3),
+        'max_ms': round(ordered[-1] * 1000, 3),
+    }
+
+
+def get_fdatasync(path=FDATASYNC_TEST_PATH, timeout=FDATASYNC_TIMEOUT_SECONDS):
+    """Latency of a small sequential write followed by fdatasync, etcd's WAL write pattern."""
+    result = {}
+
+    def measure():
+        try:
+            result['summary'] = summarize_latencies(_fdatasync_latencies(path))
+        except Exception as e:
+            result['error'] = str(e)
+    # A thread blocked on a hung disk cannot be killed; it is abandoned so the scan and the
+    # check-in that waits for it go on.
+    worker = threading.Thread(target=measure)
+    worker.daemon = True
+    worker.start()
+    worker.join(timeout)
+    if worker.isAlive():
+        return {'error': 'did not finish in %s seconds' % timeout}
+    if 'summary' in result:
+        return result['summary']
+    return {'error': result['error']}
 
 
 def get_nvme_list(selftest_url=None):
@@ -194,6 +268,7 @@ class HWinfo:
                 "cpu": get_cpus(),
                 "nvme_list": get_nvme_list(selftest_url), # runs mdev -s
                 "fio": get_fio(),
+                "fdatasync": get_fdatasync(),
                 "lshw": get_lshw(),
                 "ssd_per_numa": get_ssd_per_numa(),
                 "nvdimm": get_nvdimm(),
