@@ -64,5 +64,68 @@ class Test(unittest.TestCase):
         self.assertEquals(self.prepared, [dict(clearFirst=True, rebuildOnFailure=True)])
 
 
+
+class _CheckedIn(Exception):
+    pass
+
+
+class TestSelfTestRoom(unittest.TestCase):
+    def setUp(self):
+        self.ceremony = _ceremony()
+        self.calls = []
+        self.overThreshold = False
+        calls = self.calls
+        test = self
+        module = self.ceremony
+
+        class TalkToServer:
+            def __init__(self, amqpURL, myID):
+                pass
+
+            def checkIn(self, hwinfo):
+                calls.append('checkIn')
+                raise _CheckedIn()
+
+        class Bare(module.Ceremony):
+            def __init__(self):
+                pass
+
+            def try_to_remove_osmosis(self, destination, do_hard_cleanup=False):
+                calls.append('cleanup')
+
+            def _sync(self):
+                calls.append('sync')
+
+            def send_hwinfo(self, url):
+                calls.append('scan')
+
+        patches = [
+            (module.talktoserver, 'TalkToServer', TalkToServer),
+            (module.debugthread, 'DebugThread', lambda: None),
+            (module.network, 'list_devices_info', lambda: []),
+            (module.dirsize, 'check_storage_size_over_threshold',
+             lambda destination, threshold: test.overThreshold),
+        ]
+        for owner, name, value in patches:
+            self.addCleanup(setattr, owner, name, getattr(owner, name))
+            setattr(owner, name, value)
+        self.tested = Bare()
+        self.tested._args = argparse.Namespace(
+            inauguratorIsNetworkAlreadyConfigured=True, inauguratorServerAMQPURL='amqp://server',
+            inauguratorMyIDForServer='rack01-server01', inauguratorSelfTestServerUrl='selftest')
+
+    def _checkIn(self):
+        self.assertRaises(_CheckedIn, self.tested._osmosFromNetwork, '/destRoot')
+
+    def test_aFullDiskIsCleanedAndSyncedBeforeTheScan(self):
+        self.overThreshold = True
+        self._checkIn()
+        self.assertEquals(self.calls, ['cleanup', 'sync', 'scan', 'checkIn'])
+
+    def test_aDiskWithRoomIsScannedAsIs(self):
+        self._checkIn()
+        self.assertEquals(self.calls, ['scan', 'checkIn'])
+
+
 if __name__ == '__main__':
     unittest.main()
