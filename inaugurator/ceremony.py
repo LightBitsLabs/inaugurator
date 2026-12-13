@@ -249,10 +249,8 @@ class Ceremony:
             self._talkToServer = talktoserver.TalkToServer(
                 amqpURL=self._args.inauguratorServerAMQPURL, myID=self._args.inauguratorMyIDForServer)
             hwinfo = {'net': network.list_devices_info()}
+            self._makeRoomForSelfTest(destination)
             self.send_hwinfo(self._args.inauguratorSelfTestServerUrl)
-            if dirsize.check_storage_size_over_threshold(destination, DIR_THRESHOLD):
-                logging.info("dir: %s is over threshold: %s - cleaning osmosis" % (destination, str(DIR_THRESHOLD)))
-                self.try_to_remove_osmosis(destination)
             self._talkToServer.checkIn(hwinfo=hwinfo)
             message = self._talkToServer.label()
             self._handle_label_message(message)
@@ -309,6 +307,14 @@ class Ceremony:
             self._talkToServer.failed(message=str(exception))
         except:
             pass
+
+    def _makeRoomForSelfTest(self, destination):
+        # The self test writes its disk benchmark files to the destination, and a full disk fails it.
+        # The sync keeps the cleanup's writeback out of the benchmark's latencies.
+        if dirsize.check_storage_size_over_threshold(destination, DIR_THRESHOLD):
+            logging.info("dir: %s is over threshold: %s - cleaning osmosis" % (destination, str(DIR_THRESHOLD)))
+            self.try_to_remove_osmosis(destination)
+            self._sync()
 
     def try_to_remove_osmosis(self, destination,  do_hard_cleanup=False):
         try:
